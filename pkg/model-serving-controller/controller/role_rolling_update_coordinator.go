@@ -980,6 +980,14 @@ func calculateRoleRolloutLimits(
 					}
 				}
 			}
+			// Retention of a dependency's last old replica caps that dependency's
+			// Ready ratio, so maxSkew can stop a caller that still has several old
+			// replicas. Allow one replacement and re-evaluate once it is Ready.
+			if limits.remainingDeletions == 0 && dependencyRetentionBlocksCaller(*state, baseline, stateByName, dependencies, dependents) {
+				limits.remainingDeletions = 1
+				klog.V(2).InfoS("Allowing one step while a dependency retains its last old replica",
+					"role", state.roleName, "versionOld", state.versionOld, "dependency", baseline.roleName, "maxSkew", maxSkewPercent)
+			}
 			allowedEligible := min(state.totalToUpdate, state.startedCount+limits.remainingDeletions)
 			limits.effectivePartition = state.userPartition + state.totalToUpdate - allowedEligible
 			if limits.remainingDeletions == 0 && state.startedCount < state.totalToUpdate {
@@ -1083,6 +1091,114 @@ func fullRoleRolloutTailReady(states []coordinatedRoleState) bool {
 		}
 	}
 	return participants > 1
+}
+
+// dependencyRetentionBlocksCaller reports whether maxSkew is holding this Role
+// back only because a dependency is keeping its last old replica for an old
+// caller. The caller must have no old caller, no partition stop, and no
+// in-flight replacement. Every other dependency must already be settled or in
+// the same retained-last state, so unknown or unavailable capacity still blocks.
+func dependencyRetentionBlocksCaller(
+	state, baseline coordinatedRoleState,
+	states map[string]*coordinatedRoleState,
+	dependencies, dependents map[string][]string,
+) bool {
+	if state.userPartition != 0 || state.versionOld < 1 || !state.tailReady || state.versionStarted != state.versionReady {
+		return false
+	}
+	if len(oldDirectDependents(state.roleName, states, dependents)) > 0 {
+		return false
+	}
+	retained := states[baseline.roleName]
+	if retained == nil || !lastOldReplicaRetained(*retained, states, dependents) {
+		return false
+	}
+	if !roleDependsOn(state.roleName, baseline.roleName, dependencies) {
+		return false
+	}
+	return dependencyClosureAllowsRetentionStep(state.roleName, states, dependencies, dependents)
+}
+
+// lastOldReplicaRetained reports whether a Role is held at exactly one old
+// replica by an old caller, with every other formal replica Ready.
+func lastOldReplicaRetained(
+	state coordinatedRoleState,
+	states map[string]*coordinatedRoleState,
+	dependents map[string][]string,
+) bool {
+	if !state.versionChanged || !state.hasOldVersion || state.userPartition != 0 || state.versionOld != 1 || state.versionTotal <= 0 {
+		return false
+	}
+	if state.versionReady+state.versionOld != state.versionTotal || state.versionStarted != state.versionReady || !state.tailReady {
+		return false
+	}
+	return len(oldDirectDependents(state.roleName, states, dependents)) > 0
+}
+
+// dependencyClosureAllowsRetentionStep reports whether every Role this caller
+// depends on is either keeping exactly one old replica for an old caller, or
+// has no old replica and fully observed Ready capacity.
+func dependencyClosureAllowsRetentionStep(
+	roleName string,
+	states map[string]*coordinatedRoleState,
+	dependencies, dependents map[string][]string,
+) bool {
+	seen := map[string]bool{roleName: true}
+	var visit func(string) bool
+	visit = func(current string) bool {
+		for _, dependencyRole := range dependencies[current] {
+			if seen[dependencyRole] {
+				continue
+			}
+			seen[dependencyRole] = true
+			dependency := states[dependencyRole]
+			if dependency == nil {
+				return false
+			}
+			if !lastOldReplicaRetained(*dependency, states, dependents) && !settledDependency(*dependency) {
+				return false
+			}
+			if !visit(dependencyRole) {
+				return false
+			}
+		}
+		return true
+	}
+	return visit(roleName)
+}
+
+func settledDependency(state coordinatedRoleState) bool {
+	if !state.tailReady {
+		return false
+	}
+	// An unchanged Role does not roll forward. Its partition is not a stop
+	// for the callers that depend on it.
+	if !state.versionChanged {
+		return true
+	}
+	return state.userPartition == 0 && !state.hasOldVersion && state.versionOld == 0 &&
+		state.versionStarted == state.versionReady && state.versionReady == state.versionTotal
+}
+
+func roleDependsOn(roleName, dependencyName string, dependencies map[string][]string) bool {
+	seen := map[string]bool{roleName: true}
+	var visit func(string) bool
+	visit = func(current string) bool {
+		for _, dependencyRole := range dependencies[current] {
+			if dependencyRole == dependencyName {
+				return true
+			}
+			if seen[dependencyRole] {
+				continue
+			}
+			seen[dependencyRole] = true
+			if visit(dependencyRole) {
+				return true
+			}
+		}
+		return false
+	}
+	return visit(roleName)
 }
 
 func oldDirectDependents(

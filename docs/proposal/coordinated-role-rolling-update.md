@@ -64,6 +64,19 @@ exception is not used for a partition canary stop, unknown history, unavailable
 targets, missing capacity or uncompleted replacements, and is recomputed each
 reconcile rather than persisted.
 
+That terminal step does not run while a caller still has two or more old
+replicas. Retention can deadlock that caller anyway: the dependency keeps its
+last old replica, its Ready ratio stays at `(D-1)/D`, and maxSkew then stops
+the caller. For prefill/decode = 5/2 and skew 10%, progress stops at 3/5 and
+1/2. When that retained dependency is the slowest Role, the caller has no old
+caller of its own, and the caller has no in-flight replacement, one additional
+old replica may be replaced. The next reconcile waits until that replacement is
+Ready before allowing another step. Once every changed Role has at most one old
+replica, the terminal step above releases the caller and the dependency can drop
+its last old replica. A partition stop, unknown or unavailable dependency
+capacity, and a slower Role that is not this retained dependency do not use the
+exception. Local availability budgets still apply.
+
 ## Expansion with Volcano Gang scheduling
 
 During a simultaneous template update and replica increase, dependency admission

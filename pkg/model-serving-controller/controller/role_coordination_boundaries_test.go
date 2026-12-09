@@ -109,6 +109,136 @@ func TestAllowedTargetStartsDoesNotOverflowInt32ReplicaDomain(t *testing.T) {
 	require.Equal(t, 2147483647, allowedStartedReplicas(state, baseline, 100))
 }
 
+func TestCoordinatedRetentionAllowsOneCallerStep(t *testing.T) {
+	prefillOnDecode := []api.RoleRolloutDependency{{Role: "prefill", DependsOn: []string{"decode"}}}
+	for _, tc := range []struct {
+		name       string
+		skew       string
+		deps       []api.RoleRolloutDependency
+		states     []coordinatedRoleState
+		wantRemain int
+		wantPart   int
+	}{
+		{
+			name:       "five and two at ten percent stops with two old callers",
+			skew:       "10%",
+			deps:       prefillOnDecode,
+			states:     []coordinatedRoleState{newCoordinatedRoleStateForTest("prefill", 5, 3, 0), newCoordinatedRoleStateForTest("decode", 2, 1, 0)},
+			wantRemain: 1,
+			wantPart:   1,
+		},
+		{
+			name:       "six and two at fifteen percent",
+			skew:       "15%",
+			deps:       prefillOnDecode,
+			states:     []coordinatedRoleState{newCoordinatedRoleStateForTest("prefill", 6, 4, 0), newCoordinatedRoleStateForTest("decode", 2, 1, 0)},
+			wantRemain: 1,
+			wantPart:   1,
+		},
+		{
+			name:       "twenty and four at ten percent",
+			skew:       "10%",
+			deps:       prefillOnDecode,
+			states:     []coordinatedRoleState{newCoordinatedRoleStateForTest("prefill", 20, 17, 0), newCoordinatedRoleStateForTest("decode", 4, 3, 0)},
+			wantRemain: 1,
+			wantPart:   2,
+		},
+		{
+			name:       "in-flight replacement is not given another step",
+			skew:       "10%",
+			deps:       prefillOnDecode,
+			states:     []coordinatedRoleState{newCoordinatedRoleStateForTest("prefill", 5, 3, 1), newCoordinatedRoleStateForTest("decode", 2, 1, 0)},
+			wantRemain: 0,
+			wantPart:   1,
+		},
+		{
+			name: "partition stop does not use the retention step",
+			skew: "10%",
+			deps: prefillOnDecode,
+			states: func() []coordinatedRoleState {
+				prefill := newCoordinatedRoleStateForTest("prefill", 5, 3, 0)
+				prefill.userPartition = 1
+				return []coordinatedRoleState{prefill, newCoordinatedRoleStateForTest("decode", 2, 1, 0)}
+			}(),
+			wantRemain: 0,
+			wantPart:   3,
+		},
+		{
+			name:       "dependency that is not on its last ready replica stays a skew limit",
+			skew:       "10%",
+			deps:       prefillOnDecode,
+			states:     []coordinatedRoleState{newCoordinatedRoleStateForTest("prefill", 5, 3, 0), newCoordinatedRoleStateForTest("decode", 2, 0, 1)},
+			wantRemain: 0,
+			wantPart:   2,
+		},
+		{
+			name: "slower unrelated role is not treated as retained dependency",
+			skew: "10%",
+			deps: prefillOnDecode,
+			states: []coordinatedRoleState{
+				newCoordinatedRoleStateForTest("prefill", 5, 3, 0),
+				newCoordinatedRoleStateForTest("decode", 2, 1, 0),
+				newCoordinatedRoleStateForTest("cache", 10, 1, 0),
+			},
+			wantRemain: 0,
+			wantPart:   2,
+		},
+		{
+			name: "retained downstream chain still allows one step",
+			skew: "10%",
+			deps: []api.RoleRolloutDependency{
+				{Role: "prefill", DependsOn: []string{"decode"}},
+				{Role: "decode", DependsOn: []string{"fff"}},
+			},
+			states: []coordinatedRoleState{
+				newCoordinatedRoleStateForTest("prefill", 5, 3, 0),
+				newCoordinatedRoleStateForTest("decode", 2, 1, 0),
+				newCoordinatedRoleStateForTest("fff", 2, 1, 0),
+			},
+			wantRemain: 1,
+			wantPart:   1,
+		},
+		{
+			name: "unobserved downstream dependency blocks the step",
+			skew: "10%",
+			deps: []api.RoleRolloutDependency{
+				{Role: "prefill", DependsOn: []string{"decode"}},
+				{Role: "decode", DependsOn: []string{"fff"}},
+			},
+			states: func() []coordinatedRoleState {
+				fff := newCoordinatedRoleStateForTest("fff", 2, 1, 0)
+				fff.tailReady = false
+				return []coordinatedRoleState{
+					newCoordinatedRoleStateForTest("prefill", 5, 3, 0),
+					newCoordinatedRoleStateForTest("decode", 2, 1, 0),
+					fff,
+				}
+			}(),
+			wantRemain: 0,
+			wantPart:   2,
+		},
+		{
+			name:       "last old caller still uses the terminal step",
+			skew:       "10%",
+			deps:       prefillOnDecode,
+			states:     []coordinatedRoleState{newCoordinatedRoleStateForTest("prefill", 5, 4, 0), newCoordinatedRoleStateForTest("decode", 2, 1, 0)},
+			wantRemain: 1,
+			wantPart:   0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord := coordinationForTest(tc.skew)
+			coord.Dependencies = tc.deps
+			policy, err := calculateRoleRolloutLimits(tc.states, coord)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRemain, policy.roles["prefill"].remainingDeletions)
+			require.Equal(t, tc.wantPart, policy.roles["prefill"].effectivePartition)
+			require.True(t, policy.roles["decode"].retainOldReplica)
+			require.GreaterOrEqual(t, policy.roles["decode"].effectivePartition, 1)
+		})
+	}
+}
+
 func TestFullTailReleasesDependenciesOnlyAfterCallerDisappears(t *testing.T) {
 	coord := coordinationForTest("10%")
 	coord.Dependencies = []api.RoleRolloutDependency{{Role: "a", DependsOn: []string{"b"}}, {Role: "b", DependsOn: []string{"c"}}}
